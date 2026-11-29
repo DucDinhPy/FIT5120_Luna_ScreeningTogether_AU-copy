@@ -29,3 +29,5 @@ langsmith
 langchain-google-genai
 langchain-classic
 langchain-astradb>=0.6,<0.7
+langchain-postgres
+rank-bm25

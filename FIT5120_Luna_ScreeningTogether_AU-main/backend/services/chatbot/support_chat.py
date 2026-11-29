@@ -4,18 +4,18 @@ from typing import Annotated, Literal
 
 import httpx
 from fastapi import HTTPException
-from google.genai.errors import APIError as GeminiAPIError
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelRequest, ModelResponse, wrap_model_call
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
+from langchain_google_genai.embeddings import GoogleGenerativeAIError
 from langchain_groq import ChatGroq
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from services import choropleth, healthdirect, stats
-from services.mock_call.rag_retrieval import search_screening_knowledge
+from services.chatbot.rag_retrieval import search_screening_knowledge
 
 logger = logging.getLogger(__name__)
 MAX_LOOKUPS = 3
@@ -198,7 +198,7 @@ def _lookup_tool(name: str, schema: type[ToolArguments], sources: list[Source]) 
             return {"error": "Invalid or missing lookup details"}
         except HTTPException as exc:
             return {"error": "No matching data" if exc.status_code == 404 else "Source unavailable"}
-        except (SQLAlchemyError, GeminiAPIError, httpx.HTTPError, RuntimeError) as exc:
+        except (SQLAlchemyError, GoogleGenerativeAIError, httpx.HTTPError, RuntimeError) as exc:
             logger.warning("Support lookup %s failed: %s", name, type(exc).__name__)
             return {"error": "Source unavailable"}
 

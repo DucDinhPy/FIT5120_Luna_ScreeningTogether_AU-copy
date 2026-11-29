@@ -22,6 +22,7 @@ class KnowledgeEntry:
     source_url: str | None
     page_number: int
     similarity: float
+    file_name: str | None = None
 
 
 def search_screening_knowledge(
@@ -52,6 +53,7 @@ def search_screening_knowledge(
         """
         SELECT
             c.chunk_id,
+            d.file_name,
             d.title AS source_title,
             d.publisher,
             d.source_url,
@@ -95,6 +97,7 @@ def search_screening_knowledge(
             source_url=row["source_url"],
             page_number=row["page_number"],
             similarity=round(float(row["similarity"]), 4),
+            file_name=row["file_name"],
         )
         for row in rows
     ]
