@@ -5,14 +5,13 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
-from functools import cached_property
 from itertools import islice
 from pathlib import Path
 
 from langchain_community.document_loaders.parsers.pdf import PyPDFParser
 from langchain_core.documents import Document
 from langchain_core.documents.base import Blob
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_litellm import LiteLLMEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 from pypdf.errors import FileNotDecryptedError, PdfReadError
@@ -20,10 +19,12 @@ from sqlalchemy import text
 
 from config import settings
 from db.session import SessionLocal
-from services.chatbot.rag_embedding import GeminiEmbeddingService, pgvector_literal
+from services.chatbot.llm_gateway import build_embeddings
 
 
 CHUNK_SIZE = 1000
+# Gemini accepts at most 100 texts in one embedding request.
+EMBEDDING_BATCH_SIZE = 100
 PIPELINE_VERSION = "semantic-pdf-v1"
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
 PAGE_FOOTER = re.compile(r"page\s+\d+\s+of\s+\d+", re.I)
@@ -54,16 +55,22 @@ def _is_indexable(content: str) -> bool:
     return len(content) >= 100 and len(content.split()) >= 20
 
 
+def _embed(embeddings: LiteLLMEmbeddings, texts: list[str]) -> list[list[float]]:
+    vectors = [
+        vector
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE)
+        for vector in embeddings.embed_documents(texts[start : start + EMBEDDING_BATCH_SIZE])
+    ]
+    if len(vectors) != len(texts):
+        raise RuntimeError("Gemini returned an unexpected number of embeddings.")
+    return vectors
+
+
 class SmartPDFProcessor:
     """Prepare semantic chunks and optionally index them with the configured RAG model."""
 
-    def __init__(
-        self,
-        model_name: str | None = None,
-        api_key: str | None = None,
-        threshold: float = 0.7,
-    ) -> None:
-        self.text_splitter = ThresholdSemanticChunker(model_name, api_key, threshold)
+    def __init__(self, threshold: float = 0.7) -> None:
+        self.text_splitter = ThresholdSemanticChunker(threshold)
 
     def process_pdf(self, pdf_path: str | Path) -> list[Document]:
         """Return indexable PDF chunks for inspection."""
@@ -99,16 +106,12 @@ class SmartPDFProcessor:
         self, file_name: str, blob: Blob, metadata: DocumentMetadata
     ) -> PDFIngestResult:
         chunks, page_count, filtered_chunks = self._process_pdf(blob)
-        embedding_service = GeminiEmbeddingService()
-        vectors = [
-            pgvector_literal(
-                embedding_service.embed_document(
-                    content=chunk.page_content,
-                    title=metadata.title,
-                )
-            )
-            for chunk in chunks
-        ]
+        embeddings = build_embeddings(
+            "RETRIEVAL_DOCUMENT",
+            dimensions=settings.rag_embedding_dimensions,
+            title=metadata.title,
+        )
+        vectors = _embed(embeddings, [chunk.page_content for chunk in chunks])
         document_id = self._save_document(
             file_name=file_name,
             file_hash=hashlib.sha256(blob.as_bytes()).hexdigest(),
@@ -236,7 +239,7 @@ class SmartPDFProcessor:
         file_hash: str,
         metadata: DocumentMetadata,
         chunks: list[Document],
-        vectors: list[str],
+        vectors: list[list[float]],
     ) -> int:
         document_values = {
             "file_name": file_name,
@@ -299,7 +302,8 @@ class SmartPDFProcessor:
                         "page_number": chunk.metadata["page"],
                         "chunk_index": chunk.metadata["chunk_index"],
                         "content": chunk.page_content,
-                        "embedding": vector,
+                        # pgvector reads the list's text form, e.g. "[0.1, 0.2]".
+                        "embedding": str(vector),
                     }
                     for chunk, vector in zip(chunks, vectors, strict=True)
                 ],
@@ -308,30 +312,13 @@ class SmartPDFProcessor:
 
 
 class ThresholdSemanticChunker:
-    def __init__(
-        self,
-        model_name: str | None = None,
-        api_key: str | None = None,
-        threshold: float = 0.7,
-    ) -> None:
+    def __init__(self, threshold: float = 0.7) -> None:
         if not -1 <= threshold <= 1:
             raise ValueError("The cosine similarity threshold must be between -1 and 1.")
-        self.model_name = model_name or settings.rag_embedding_model
-        self.api_key = api_key
         self.threshold = threshold
+        self.embeddings = build_embeddings("SEMANTIC_SIMILARITY")
         self.long_sentence_splitter = RecursiveCharacterTextSplitter(
             chunk_size=CHUNK_SIZE, chunk_overlap=0
-        )
-
-    @cached_property
-    def embeddings(self) -> GoogleGenerativeAIEmbeddings:
-        api_key = self.api_key
-        if api_key is None and settings.gemini_api_key is not None:
-            api_key = settings.gemini_api_key.get_secret_value()
-        if not api_key or not api_key.strip():
-            raise RuntimeError("GEMINI_API_KEY is not configured.")
-        return GoogleGenerativeAIEmbeddings(
-            model=self.model_name, api_key=api_key.strip(), vertexai=False
         )
 
     def split(self, text: str) -> list[str]:
@@ -343,14 +330,7 @@ class ThresholdSemanticChunker:
         if len(sentences) < 2:
             return sentences
 
-        vectors = self.embeddings.embed_documents(
-            sentences, task_type="SEMANTIC_SIMILARITY"
-        )
-        if len(vectors) != len(sentences):
-            raise RuntimeError(
-                "Gemini returned an unexpected number of sentence vectors."
-            )
-
+        vectors = _embed(self.embeddings, sentences)
         chunks = []
         current = sentences[0]
         for sentence, left, right in zip(
@@ -393,6 +373,3 @@ class ThresholdSemanticChunker:
             for document in documents
             for chunk_index, content in enumerate(self.split(document.page_content))
         ]
-
-
-ThresholdSematicChunker = ThresholdSemanticChunker

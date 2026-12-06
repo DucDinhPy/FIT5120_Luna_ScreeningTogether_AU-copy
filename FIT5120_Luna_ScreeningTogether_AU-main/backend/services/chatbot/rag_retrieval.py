@@ -1,20 +1,29 @@
 import atexit
 import logging
+import re
 from asyncio import SelectorEventLoop, run_coroutine_threadsafe
-from dataclasses import dataclass
 from threading import Lock, Thread
 
+from langchain_core.documents import Document
 from langchain_postgres import PGEngine, PGVectorStore
 from langchain_postgres.v2.indexes import DistanceStrategy
+from rank_bm25 import BM25Okapi
 from sqlalchemy import bindparam, text
 from sqlalchemy.engine import RowMapping, make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from config import settings
-from services.chatbot.rag_embedding import GeminiEmbeddingService
+from services.chatbot.llm_gateway import build_embeddings
 
 
 logger = logging.getLogger(__name__)
+
+# Dense candidates fetched for hybrid ranking before the result limit applies.
+HYBRID_CANDIDATES = 20
+DENSE_WEIGHT = 0.7
+SPARSE_WEIGHT = 0.3
+RRF_CONSTANT = 60
+WORD = re.compile(r"\w+")
 
 SOURCE_QUERY = text(
     """
@@ -26,16 +35,24 @@ SOURCE_QUERY = text(
 ).bindparams(bindparam("chunk_ids", expanding=True))
 
 
-@dataclass(frozen=True)
-class KnowledgeEntry:
-    chunk_id: int
-    content: str
-    source_title: str
-    publisher: str
-    source_url: str | None
-    page_number: int
-    similarity: float
-    file_name: str | None = None
+def _hybrid_order(query: str, contents: list[str]) -> list[int]:
+    """Order dense-ranked candidates by weighted reciprocal rank fusion with BM25.
+
+    Candidates without a keyword match keep their dense position, so a query in
+    another language than the documents falls back to the dense ranking.
+    """
+    fused = [DENSE_WEIGHT / (RRF_CONSTANT + rank) for rank in range(1, len(contents) + 1)]
+    query_tokens = WORD.findall(query.casefold())
+    corpus = [WORD.findall(content.casefold()) for content in contents]
+    if query_tokens and any(corpus):
+        scores = BM25Okapi(corpus).get_scores(query_tokens)
+        keyword_matches = sorted(
+            (index for index, score in enumerate(scores) if score > 0),
+            key=lambda index: -scores[index],
+        )
+        for rank, index in enumerate(keyword_matches, start=1):
+            fused[index] += SPARSE_WEIGHT / (RRF_CONSTANT + rank)
+    return sorted(range(len(contents)), key=lambda index: -fused[index])
 
 
 class Retriever:
@@ -48,7 +65,9 @@ class Retriever:
             if self._vectorstore is not None:
                 return self._vectorstore
 
-            embedder = GeminiEmbeddingService()
+            embeddings = build_embeddings(
+                "QUESTION_ANSWERING", dimensions=settings.rag_embedding_dimensions
+            )
             database_url = make_url(settings.database_url.get_secret_value()).set(
                 drivername="postgresql+psycopg"
             )
@@ -73,7 +92,7 @@ class Retriever:
                     engine=PGEngine.from_engine(pool, loop=loop),
                     schema_name="rag",
                     table_name="chunk",
-                    embedding_service=embedder.embeddings,
+                    embedding_service=embeddings,
                     id_column="chunk_id",
                     content_column="content",
                     embedding_column="embedding",
@@ -85,7 +104,7 @@ class Retriever:
                 close_engine()
                 raise
 
-            self._embedder = embedder
+            self._embeddings = embeddings
             self._pool = pool
             self._loop = loop
             self._vectorstore = vectorstore
@@ -102,7 +121,12 @@ class Retriever:
         query: str,
         limit: int = 3,
         min_similarity: float = 0.60,
-    ) -> list[KnowledgeEntry]:
+    ) -> list[Document]:
+        """Return the best matching chunks.
+
+        Each document's metadata holds page_number, source_title, publisher,
+        source_url, file_name and similarity.
+        """
         query = query.strip()
         if len(query) < 2:
             logger.info("RAG search skipped: query_too_short=true")
@@ -118,11 +142,14 @@ class Retriever:
             limit,
         )
         vectorstore = self._get_vectorstore()
-        embedding = self._embedder.embed_query(query)
-        hits = vectorstore.similarity_search_with_score_by_vector(embedding, k=limit)
+
+        embedding = self._embeddings.embed_query(query)
+        hits = vectorstore.similarity_search_with_score_by_vector(
+            embedding, k=max(limit, HYBRID_CANDIDATES)
+        )
         max_distance = 1.0 - min_similarity
         matches = [
-            (int(doc.id), doc, float(distance))
+            (doc, float(distance))
             for doc, distance in hits
             if doc.id is not None and float(distance) <= max_distance
         ]
@@ -130,28 +157,20 @@ class Retriever:
             logger.info("RAG search completed: result_count=0")
             return []
 
-        chunk_ids = [chunk_id for chunk_id, _, _ in matches]
+        order = _hybrid_order(query, [doc.page_content for doc, _ in matches])
+        matches = [matches[index] for index in order[:limit]]
+
         sources = run_coroutine_threadsafe(
-            self._load_sources(chunk_ids), self._loop
+            self._load_sources([int(doc.id) for doc, _ in matches]), self._loop
         ).result()
         results = []
-        for chunk_id, doc, distance in matches:
-            source = sources.get(chunk_id)
+        for doc, distance in matches:
+            source = sources.get(int(doc.id))
             if source is None:
                 # An ingest can replace the chunk between vector search and source lookup.
                 continue
-            results.append(
-                KnowledgeEntry(
-                    chunk_id=chunk_id,
-                    content=doc.page_content,
-                    source_title=source["source_title"],
-                    publisher=source["publisher"],
-                    source_url=source["source_url"],
-                    page_number=doc.metadata["page_number"],
-                    similarity=round(1.0 - distance, 4),
-                    file_name=source["file_name"],
-                )
-            )
+            doc.metadata.update(source, similarity=round(1.0 - distance, 4))
+            results.append(doc)
 
         logger.info("RAG search completed: result_count=%d", len(results))
         return results

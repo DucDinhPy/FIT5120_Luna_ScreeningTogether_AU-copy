@@ -31,3 +31,11 @@ langchain-classic
 langchain-astradb>=0.6,<0.7
 langchain-postgres
 rank-bm25
+langchain-experimental 
+open-clip-torch
+wikipedia-api
+arxiv
+wikipedia
+langgraph-cli[inmem]
+litellm
+langchain-litellm>=0.12,<1

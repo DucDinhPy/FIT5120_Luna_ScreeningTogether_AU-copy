@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     groq_chat_model: str = "openai/gpt-oss-20b"
 
+    support_chat_fallback_models: list[str] = ["groq/openai/gpt-oss-120b"]
+
     rag_pipeline_version: str = "v2-no-classifier"
 
     rag_embedding_model: str = (
