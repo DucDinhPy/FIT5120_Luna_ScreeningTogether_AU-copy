@@ -69,7 +69,7 @@ def _embed(embeddings: LiteLLMEmbeddings, texts: list[str]) -> list[list[float]]
 class SmartPDFProcessor:
     """Prepare semantic chunks and optionally index them with the configured RAG model."""
 
-    def __init__(self, threshold: float = 0.7) -> None:
+    def __init__(self, threshold: float = 0.90) -> None:
         self.text_splitter = ThresholdSemanticChunker(threshold)
 
     def process_pdf(self, pdf_path: str | Path) -> list[Document]:
@@ -312,7 +312,7 @@ class SmartPDFProcessor:
 
 
 class ThresholdSemanticChunker:
-    def __init__(self, threshold: float = 0.7) -> None:
+    def __init__(self, threshold: float = 0.90) -> None:
         if not -1 <= threshold <= 1:
             raise ValueError("The cosine similarity threshold must be between -1 and 1.")
         self.threshold = threshold

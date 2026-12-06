@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import MarkdownIt from 'markdown-it'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { askSupport, type SupportSource, type SupportTurn } from '@/api/supportChat'
 import { useTranslation } from '@/i18n/useTranslation'
 
 const props = defineProps<{ open: boolean }>()
 const { t, currentLanguage } = useTranslation()
-const turns = ref<(SupportTurn & { sources: SupportSource[] })[]>([])
+const turns = ref<(SupportTurn & { sources: SupportSource[]; answerHtml?: string })[]>([])
+const markdown = new MarkdownIt({ html: false, breaks: true }).disable('image')
 const transcript = ref<HTMLElement>()
 const question = ref('')
 const pending = ref('')
@@ -53,7 +55,8 @@ async function send() {
     }))
     const reply = await askSupport(message, history, request.signal)
     if (reply) {
-      turns.value.push({ question: message, ...reply })
+      const answerHtml = markdown.render(reply.answer.trimEnd().replace(/(?:^|\s)\*\*$/u, ''))
+      turns.value.push({ question: message, ...reply, answerHtml })
       question.value = ''
     } else {
       error.value = 'supportChat.unavailable'
@@ -84,9 +87,15 @@ function sendOnEnter(event: KeyboardEvent) {
   >
     <article v-for="(turn, index) in turns" :key="index" class="support-turn">
       <p class="support-question" dir="auto">{{ turn.question }}</p>
-      <p class="support-answer" dir="auto">{{ turn.answer }}</p>
-      <div v-if="turn.sources.length" class="support-sources">
-        <strong>{{ t('supportChat.sources') }}</strong>
+      <div
+        v-if="turn.answerHtml !== undefined"
+        class="support-answer support-answer-markdown"
+        dir="auto"
+        v-html="turn.answerHtml"
+      ></div>
+      <p v-else class="support-answer" dir="auto">{{ turn.answer }}</p>
+      <details v-if="turn.sources.length" class="support-sources">
+        <summary>{{ t('supportChat.sources') }} ({{ turn.sources.length }})</summary>
         <ol>
           <li v-for="(source, sourceIndex) in turn.sources" :key="sourceIndex">
             <a v-if="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">
@@ -97,7 +106,7 @@ function sendOnEnter(event: KeyboardEvent) {
             <span v-if="source.page"> · {{ t('supportChat.page', { number: source.page }) }}</span>
           </li>
         </ol>
-      </div>
+      </details>
     </article>
     <article v-if="pending" class="support-turn">
       <p class="support-question" dir="auto">{{ pending }}</p>
@@ -173,6 +182,31 @@ function sendOnEnter(event: KeyboardEvent) {
   background: #fff;
 }
 
+.support-answer-markdown {
+  white-space: normal;
+}
+
+.support-answer-markdown > :deep(*) {
+  margin-block: 0;
+}
+
+.support-answer-markdown > :deep(* + *) {
+  margin-block-start: 0.625em;
+}
+
+.support-answer-markdown :deep(ul),
+.support-answer-markdown :deep(ol) {
+  padding-inline-start: 1.5em;
+}
+
+.support-answer-markdown :deep(ul) {
+  list-style: disc;
+}
+
+.support-answer-markdown :deep(ol) {
+  list-style: decimal;
+}
+
 .support-pending {
   color: var(--chat-muted);
 }
@@ -182,6 +216,18 @@ function sendOnEnter(event: KeyboardEvent) {
   color: var(--chat-muted);
   font-size: 0.8125rem;
   overflow-wrap: anywhere;
+}
+
+.support-sources summary {
+  width: fit-content;
+  padding-block: 4px;
+  color: var(--chat-accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.support-sources summary:hover {
+  text-decoration: underline;
 }
 
 .support-sources ol {
