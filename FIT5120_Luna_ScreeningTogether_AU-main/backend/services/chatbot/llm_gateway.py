@@ -30,8 +30,12 @@ litellm.suppress_debug_info = True
 CHAT_MODEL_ALIAS = "support-chat"
 CHAT_TIMEOUT_SECONDS = 15.0
 CHAT_MAX_TOKENS = 1000
+GUARD_MODEL_ALIAS = "support-guard"
+GUARD_MODEL = "groq/openai/gpt-oss-safeguard-20b"
+GUARD_TIMEOUT_SECONDS = 5.0
+GUARD_MAX_TOKENS = 200
 EMBEDDING_TIMEOUT_SECONDS = 20.0
-LOW_REASONING_MODELS = ("groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b")
+LOW_REASONING_MODELS = ("groq/openai/gpt-oss-20b", "groq/openai/gpt-oss-120b", GUARD_MODEL)
 # The Router raises RouterRateLimitError while a model with a bad key or name is in cooldown.
 GATEWAY_ERRORS: tuple[type[Exception], ...] = (*LITELLM_EXCEPTION_TYPES, RouterRateLimitError)
 
@@ -58,8 +62,8 @@ def _secret(value: SecretStr | None) -> str | None:
     return (value.get_secret_value().strip() or None) if value else None
 
 
-def _deployment(alias: str, model: str) -> dict:
-    params: dict[str, Any] = {"model": model}
+def _deployment(alias: str, model: str, **extra: Any) -> dict:
+    params: dict[str, Any] = {"model": model, **extra}
     # Other providers read their own environment variable, e.g. OPENAI_API_KEY.
     provider_keys = {"groq": settings.groq_api_key, "gemini": settings.gemini_api_key}
     api_key = _secret(provider_keys.get(model.split("/", 1)[0]))
@@ -86,6 +90,7 @@ def _chat_router() -> Router:
         model_list=[
             _deployment(CHAT_MODEL_ALIAS, primary),
             *map(_deployment, fallback_aliases, fallback_models),
+            _deployment(GUARD_MODEL_ALIAS, GUARD_MODEL, timeout=GUARD_TIMEOUT_SECONDS),
         ],
         fallbacks=[{CHAT_MODEL_ALIAS: fallback_aliases}] if fallback_aliases else [],
         timeout=CHAT_TIMEOUT_SECONDS,
@@ -109,6 +114,16 @@ def get_chat_model() -> ChatLiteLLMRouter:
         model=CHAT_MODEL_ALIAS,
         max_tokens=CHAT_MAX_TOKENS,
         temperature=1.0,
+    )
+
+
+def get_guard_model() -> ChatLiteLLMRouter:
+    """Return the safety classifier that screens user messages. It has no fallback."""
+    return ChatLiteLLMRouter(
+        router=_chat_router(),
+        model=GUARD_MODEL_ALIAS,
+        max_tokens=GUARD_MAX_TOKENS,
+        temperature=0.0,
     )
 
 

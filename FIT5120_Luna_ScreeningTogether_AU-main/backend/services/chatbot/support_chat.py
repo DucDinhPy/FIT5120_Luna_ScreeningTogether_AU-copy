@@ -244,7 +244,8 @@ def _control_lookups(
 
 
 def answer_question(request: ChatRequest) -> ChatResponse:
-    if is_prompt_injection(request.message):
+    message = redact_pii(request.message)
+    if is_prompt_injection(message):
         logger.warning("Support chat blocked a prompt-injection attempt")
         return ChatResponse(answer=BLOCKED_REPLY, sources=[])
 
@@ -254,7 +255,7 @@ def answer_question(request: ChatRequest) -> ChatResponse:
             HumanMessage(content=redact_pii(turn.question)),
             AIMessage(content=turn.answer),
         ])
-    messages.append(HumanMessage(content=redact_pii(request.message)))
+    messages.append(HumanMessage(content=message))
 
     sources: list[Source] = []
     tools = [_lookup_tool(name, schema, sources) for name, schema in TOOL_ARGUMENTS.items()]
