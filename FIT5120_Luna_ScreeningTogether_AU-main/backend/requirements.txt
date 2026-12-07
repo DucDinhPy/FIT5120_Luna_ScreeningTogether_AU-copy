@@ -39,3 +39,4 @@ wikipedia
 langgraph-cli[inmem]
 litellm
 langchain-litellm>=0.12,<1
+langchain-nvidia-ai-endpoints
