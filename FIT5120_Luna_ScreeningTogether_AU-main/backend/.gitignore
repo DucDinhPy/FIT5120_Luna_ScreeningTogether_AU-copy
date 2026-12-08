@@ -33,6 +33,3 @@ data/
 
 #Data files (raw xlsx)
 *.xlsx
-
-# Backend tests
-/tests/
